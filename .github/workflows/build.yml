@@ -1,0 +1,656 @@
+name: build
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.7
+      - name: Proje dosyalarini olustur
+        run: |
+          mkdir -p src/main/java/deniswv2 src/main/resources
+          cat > settings.gradle << 'EOF'
+          pluginManagement {
+              repositories {
+                  maven { name = 'Fabric'; url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'deniswv2'
+          EOF
+          cat > gradle.properties << 'EOF'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+
+          minecraft_version=1.20.1
+          yarn_mappings=1.20.1+build.10
+          loader_version=0.15.11
+          fabric_version=0.92.2+1.20.1
+
+          mod_version=1.0.0
+          maven_group=deniswv2
+          archives_base_name=deniswv2
+          EOF
+          cat > build.gradle << 'EOF'
+          plugins {
+              id 'fabric-loom' version '1.6-SNAPSHOT'
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          base {
+              archivesName = project.archives_base_name
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 17
+              it.options.encoding = 'UTF-8'
+          }
+
+          java {
+              withSourcesJar()
+              sourceCompatibility = JavaVersion.VERSION_17
+              targetCompatibility = JavaVersion.VERSION_17
+          }
+          EOF
+          cat > src/main/resources/fabric.mod.json << 'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "deniswv2",
+            "version": "1.0.0",
+            "name": "deniswV2",
+            "environment": "client",
+            "entrypoints": {
+              "client": ["deniswv2.DeniswV2"]
+            },
+            "depends": {
+              "fabricloader": ">=0.15.0",
+              "fabric-api": "*",
+              "minecraft": "~1.20.1",
+              "java": ">=17"
+            }
+          }
+          EOF
+          cat > src/main/java/deniswv2/DeniswV2.java << 'EOF'
+          package deniswv2;
+
+          import com.mojang.blaze3d.systems.RenderSystem;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderContext;
+          import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderEvents;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.client.network.ClientPlayerEntity;
+          import net.minecraft.client.option.KeyBinding;
+          import net.minecraft.client.render.BufferBuilder;
+          import net.minecraft.client.render.GameRenderer;
+          import net.minecraft.client.render.Tessellator;
+          import net.minecraft.client.render.VertexFormat;
+          import net.minecraft.client.render.VertexFormats;
+          import net.minecraft.client.util.InputUtil;
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.Hand;
+          import net.minecraft.util.hit.BlockHitResult;
+          import net.minecraft.util.hit.HitResult;
+          import net.minecraft.util.math.Box;
+          import net.minecraft.util.math.MathHelper;
+          import net.minecraft.util.math.Vec3d;
+          import net.minecraft.world.RaycastContext;
+          import org.joml.Matrix4f;
+          import org.lwjgl.glfw.GLFW;
+
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.Optional;
+          import java.util.Properties;
+          import java.util.function.BooleanSupplier;
+          import java.util.function.Consumer;
+          import java.util.function.DoubleConsumer;
+          import java.util.function.DoubleSupplier;
+
+          public class DeniswV2 implements ClientModInitializer {
+              static boolean aim, trigger, esp;
+              static boolean pendingGui;
+              static PlayerEntity aimTarget;      // aim assist'in o an baktığı hedef
+              static float jitSmooth = 1f, jitSpeed = 1f, accYaw, accPitch;
+              static long lastFrame;
+              static PlayerEntity espTarget;      // ring çizilen hedef
+              static double ESP_RADIUS = 0.65;    // halka yarıçapı (blok)
+              static double ESP_SPEED = 1.5;      // halkanın yukarı-aşağı hızı
+              static final int TRAIL = 8;         // halkanın arkasındaki iz sayısı
+              // Ayarlar (menüdeki sliderlardan değişir)
+          static double RANGE = 4.5;     // aim assist menzili
+          static float FOV = 140f;       // toplam görüş konisi (derece): 180 = önüne ±90°, 360 = etrafın tamamı
+          static float SPEED = 30f;      // tick başına maksimum dönüş hızı (derece)
+          static float SMOOTH = 0.25f;   // 0-1, düşük = daha yumuşak
+          static float CHARGE = 0.95f;   // trigger için saldırı şarjı
+          static double REACH = 3.0;     // trigger menzili (2-6 blok)
+          static double DELAY = 300;     // trigger vuruşlar arası minimum bekleme (ms, 100-700)
+          static double CPS = 10;        // trigger maksimum tık/saniye
+          static long lastHit;
+          static boolean bypass;          // HvH bypass: insan benzeri davranış
+          static double JITTER = 0.3;     // rastgelelik miktarı (0-1)
+          static double MISS = 5;         // trigger'ın tıkı kaçırma şansı (%)
+          static final java.util.Random RNG = new java.util.Random();
+          static PlayerEntity lastTrig;   // trigger reaksiyon süresi takibi
+          static long seen, reaction = 100, nextInterval = 300;
+
+          KeyBinding kGui;
+
+          @Override
+          public void onInitializeClient() {
+              kGui = key("key.deniswv2.gui", GLFW.GLFW_KEY_K);
+              loadBinds();
+              ClientTickEvents.END_CLIENT_TICK.register(this::tick);
+              WorldRenderEvents.LAST.register(this::renderEsp);
+              WorldRenderEvents.START.register(this::aimFrame);
+
+              // Mobil/klavyesiz kullanım: sohbetten /deniswv2 gui | aim | trigger | esp
+              ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
+                  dispatcher.register(ClientCommandManager.literal("deniswv2")
+                      .then(ClientCommandManager.literal("gui").executes(c -> { pendingGui = true; return 1; }))
+                      .then(ClientCommandManager.literal("aim").executes(c -> {
+                          aim = !aim; toggle("AimAssist", aim, MinecraftClient.getInstance()); return 1; }))
+                      .then(ClientCommandManager.literal("trigger").executes(c -> {
+                          trigger = !trigger; toggle("TriggerBot", trigger, MinecraftClient.getInstance()); return 1; }))
+                      .then(ClientCommandManager.literal("esp").executes(c -> {
+                          esp = !esp; toggle("TargetESP", esp, MinecraftClient.getInstance()); return 1; }))));
+          }
+
+          KeyBinding key(String name, int code) {
+              return KeyBindingHelper.registerKeyBinding(
+                  new KeyBinding(name, InputUtil.Type.KEYSYM, code, "deniswV2"));
+          }
+
+          void toggle(String name, boolean on, MinecraftClient mc) {
+              mc.player.sendMessage(Text.literal(name + (on ? " §aON" : " §cOFF")), true);
+          }
+
+          void tick(MinecraftClient mc) {
+              ClientPlayerEntity p = mc.player;
+              if (p == null || mc.world == null) return;
+
+              // GUI: komuttan gelen istek sohbet kapandıktan sonra açılır
+              if (pendingGui) { pendingGui = false; mc.setScreen(new ClickGui()); }
+              while (kGui.wasPressed())  mc.setScreen(new ClickGui());
+
+              // Menüden atanan tuşlar (menü açıkken / sohbet açıkken tetiklenmez)
+              long win = mc.getWindow().getHandle();
+              for (ClickGui.Mod m : ClickGui.MODS) {
+                  boolean now = m.key >= 0 && isDown(win, m.key);
+                  if (now && !m.down && mc.currentScreen == null) {
+                      boolean v = !m.get.getAsBoolean();
+                      m.set.accept(v);
+                      toggle(m.name, v, mc);
+                  }
+                  m.down = now;
+              }
+
+              PlayerEntity target = findTarget(mc, p);
+
+              // Target ESP hedefi: nişana en yakın oyuncu (aim range'den bağımsız, en az 8 blok)
+              espTarget = esp ? findTarget(mc, p, Math.max(RANGE, 8.0), 360f) : null;
+
+              // Aim assist: hedef burada seçilir, dönüş her render karesinde aimFrame() içinde yapılır
+              aimTarget = (aim && target != null && mc.options.attackKey.isPressed()) ? target : null;
+              if (bypass) {                                   // rastgelelik tick'te bir kez güncellenir (titreme yapmaz)
+                  jitSmooth = 1f + (float) ((RNG.nextDouble() - 0.5) * 2 * JITTER);
+                  jitSpeed  = 1f + (float) ((RNG.nextDouble() - 0.5) * 2 * JITTER);
+              } else { jitSmooth = 1f; jitSpeed = 1f; }
+
+              // Trigger bot: crosshair REACH içinde bir oyuncunun üstündeyse; şarj, delay ve CPS uygunsa vur
+              if (trigger && mc.currentScreen == null) {
+                  long now = System.currentTimeMillis();
+                  double reach = bypass ? Math.min(REACH, 3.0) : REACH;     // bypass: vanilla reach sınırı
+                  PlayerEntity t = playerInCrosshair(mc, p, reach);
+
+                  if (t != lastTrig) {                                        // yeni hedef: reaksiyon süresi
+                      lastTrig = t; seen = now; reaction = 80 + (long) (RNG.nextDouble() * 70);
+                  }
+                  double base = Math.max(DELAY, 1000.0 / CPS);
+                  long interval = bypass ? nextInterval : (long) base;
+                  boolean ready = now - lastHit >= interval
+                      && p.getAttackCooldownProgress(0.5f) >= CHARGE
+                      && (!bypass || now - seen >= reaction);
+
+                  if (t != null && ready) {
+                      if (bypass && RNG.nextDouble() * 100 < MISS) {
+                          p.swingHand(Hand.MAIN_HAND);                        // "kaçırılmış" tık: sadece salla
+                      } else {
+                          mc.interactionManager.attackEntity(p, t);
+                          p.swingHand(Hand.MAIN_HAND);
+                      }
+                      lastHit = now;
+                      nextInterval = (long) (base * (1 + (RNG.nextDouble() - 0.5) * 2 * JITTER));
+                  }
+              }
+          }
+
+          // ---- Tuş atamaları: config/deniswv2.properties ----
+          // key >= 1000 -> mouse butonu (1000 + GLFW buton no), key >= 0 -> klavye, -1 -> atanmamış
+          static boolean isDown(long win, int key) {
+              return key >= 1000
+                  ? GLFW.glfwGetMouseButton(win, key - 1000) == GLFW.GLFW_PRESS
+                  : GLFW.glfwGetKey(win, key) == GLFW.GLFW_PRESS;
+          }
+
+          static Path bindFile() {
+              return FabricLoader.getInstance().getConfigDir().resolve("deniswv2.properties");
+          }
+
+          static void loadBinds() {
+              Path f = bindFile();
+              if (!Files.exists(f)) return;
+              Properties pr = new Properties();
+              try (InputStream in = Files.newInputStream(f)) { pr.load(in); } catch (IOException e) { return; }
+              for (ClickGui.Mod m : ClickGui.MODS) {
+                  String v = pr.getProperty("bind." + m.name);
+                  if (v == null) continue;
+                  try { m.key = Integer.parseInt(v.trim()); } catch (NumberFormatException ignored) {}
+              }
+          }
+
+          static void saveBinds() {
+              Properties pr = new Properties();
+              for (ClickGui.Mod m : ClickGui.MODS) pr.setProperty("bind." + m.name, String.valueOf(m.key));
+              try (OutputStream out = Files.newOutputStream(bindFile())) { pr.store(out, "deniswV2 keybinds"); }
+              catch (IOException ignored) {}
+          }
+
+          // ---- Aim assist: her render karesinde, interpolasyonlu konumla, kare süresinden bağımsız ----
+          void aimFrame(WorldRenderContext ctx) {
+              long nowN = System.nanoTime();
+              float dt = lastFrame == 0 ? 0.016f : Math.min((nowN - lastFrame) / 1e9f, 0.1f);
+              lastFrame = nowN;
+
+              MinecraftClient mc = MinecraftClient.getInstance();
+              ClientPlayerEntity p = mc.player;
+              PlayerEntity t = aimTarget;
+              if (p == null || t == null || !t.isAlive() || mc.currentScreen != null) {
+                  accYaw = 0; accPitch = 0;
+                  return;
+              }
+
+              float td = ctx.tickDelta();
+              Vec3d eye = p.getCameraPosVec(td);
+              Vec3d tp = new Vec3d(MathHelper.lerp(td, t.prevX, t.getX()),
+                                   MathHelper.lerp(td, t.prevY, t.getY()),
+                                   MathHelper.lerp(td, t.prevZ, t.getZ()));
+              Vec3d to = tp.add(0, t.getHeight() * 0.85, 0).subtract(eye);
+              float yaw = (float) (Math.toDegrees(Math.atan2(to.z, to.x)) - 90.0);
+              float pitch = (float) -Math.toDegrees(Math.atan2(to.y, Math.hypot(to.x, to.z)));
+
+              float steps = dt * 20f;                                        // 20 tick/sn'ye göre normalize
+              float smooth = Math.min(1f, SMOOTH * jitSmooth);
+              float k = 1f - (float) Math.pow(1f - smooth, steps);           // FPS'ten bağımsız yumuşatma
+              float maxStep = SPEED * jitSpeed * steps;
+              float dyaw = MathHelper.clamp(
+                  MathHelper.wrapDegrees(yaw - p.getYaw(td)) * k, -maxStep, maxStep);
+              float dpitch = MathHelper.clamp((pitch - p.getPitch(td)) * k, -maxStep, maxStep);
+
+              if (bypass) {                                                  // GCD: fare hassasiyet adımına yuvarla
+                  float f = (float) (mc.options.getMouseSensitivity().getValue() * 0.6 + 0.2);
+                  float gcd = f * f * f * 8f * 0.15f;
+                  accYaw += dyaw; accPitch += dpitch;                        // küçük adımlar birikip uygulanır
+                  dyaw = Math.round(accYaw / gcd) * gcd;
+                  dpitch = Math.round(accPitch / gcd) * gcd;
+                  accYaw -= dyaw; accPitch -= dpitch;
+              }
+
+              // Fare ile aynı yöntem: yaw/pitch ile prev değerleri birlikte kaydır (tick interpolasyonu bozulmaz)
+              float newPitch = MathHelper.clamp(p.getPitch() + dpitch, -90f, 90f);
+              float realDp = newPitch - p.getPitch();
+              p.setYaw(p.getYaw() + dyaw);
+              p.prevYaw += dyaw;
+              p.setPitch(newPitch);
+              p.prevPitch += realDp;
+          }
+
+          // ---- Target ESP: hedefin etrafında yukarı-aşağı gezen parlak beyaz halka + iz ----
+          void renderEsp(WorldRenderContext ctx) {
+              PlayerEntity t = espTarget;
+              if (!esp || t == null || !t.isAlive()) return;
+
+              Vec3d cam = ctx.camera().getPos();
+              float td = ctx.tickDelta();
+              double x = MathHelper.lerp(td, t.prevX, t.getX()) - cam.x;
+              double y = MathHelper.lerp(td, t.prevY, t.getY()) - cam.y;
+              double z = MathHelper.lerp(td, t.prevZ, t.getZ()) - cam.z;
+              double h = t.getHeight();
+              Matrix4f m = ctx.matrixStack().peek().getPositionMatrix();
+
+              RenderSystem.enableBlend();
+              RenderSystem.defaultBlendFunc();
+              RenderSystem.disableCull();
+              RenderSystem.disableDepthTest();          // duvar arkasından da görünür
+              RenderSystem.setShader(GameRenderer::getPositionColorProgram);
+
+              double time = System.currentTimeMillis() / 1000.0 * ESP_SPEED * Math.PI;
+              for (int i = 0; i < TRAIL; i++) {
+                  double phase = time - i * 0.14;                       // her iz bir adım geriden gelir
+                  double ry = y + (Math.sin(phase) * 0.5 + 0.5) * h;
+                  float fade = 1f - (float) i / TRAIL;
+                  for (int g = 0; g < 3; g++) {                         // glow: dışa doğru şeffaflaşan bantlar
+                      double w = 0.015 + g * 0.035;
+                      float a = (g == 0 ? 0.95f : 0.22f / g) * fade;
+                      drawRing(m, x, ry, z, ESP_RADIUS - w, ESP_RADIUS + w, 0.015 + g * 0.02, a);
+                  }
+              }
+
+              RenderSystem.enableDepthTest();
+              RenderSystem.enableCull();
+              RenderSystem.disableBlend();
+          }
+
+          // Yatay halka (üstten) + dikey ince bant (yandan bakınca da görünsün)
+          void drawRing(Matrix4f m, double cx, double cy, double cz, double r1, double r2, double hh, float a) {
+              final int seg = 48;
+              BufferBuilder b = Tessellator.getInstance().getBuffer();
+              b.begin(VertexFormat.DrawMode.TRIANGLE_STRIP, VertexFormats.POSITION_COLOR);
+              for (int i = 0; i <= seg; i++) {
+                  double ang = i * 2 * Math.PI / seg, c = Math.cos(ang), s = Math.sin(ang);
+                  b.vertex(m, (float) (cx + c * r1), (float) cy, (float) (cz + s * r1)).color(1f, 1f, 1f, a).next();
+                  b.vertex(m, (float) (cx + c * r2), (float) cy, (float) (cz + s * r2)).color(1f, 1f, 1f, a).next();
+              }
+              Tessellator.getInstance().draw();
+
+              b.begin(VertexFormat.DrawMode.TRIANGLE_STRIP, VertexFormats.POSITION_COLOR);
+              for (int i = 0; i <= seg; i++) {
+                  double ang = i * 2 * Math.PI / seg, c = Math.cos(ang), s = Math.sin(ang);
+                  double r = (r1 + r2) / 2;
+                  b.vertex(m, (float) (cx + c * r), (float) (cy - hh), (float) (cz + s * r)).color(1f, 1f, 1f, a).next();
+                  b.vertex(m, (float) (cx + c * r), (float) (cy + hh), (float) (cz + s * r)).color(1f, 1f, 1f, a).next();
+              }
+              Tessellator.getInstance().draw();
+          }
+
+          // Bakış çizgisi üzerinde, reach içinde ve önünde blok olmayan en yakın oyuncu
+          PlayerEntity playerInCrosshair(MinecraftClient mc, ClientPlayerEntity p, double reach) {
+              Vec3d eye = p.getEyePos();
+              Vec3d end = eye.add(p.getRotationVec(1.0f).multiply(reach));
+
+              double blockDist = Double.MAX_VALUE;
+              BlockHitResult bh = mc.world.raycast(new RaycastContext(eye, end,
+                  RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, p));
+              if (bh.getType() == HitResult.Type.BLOCK) blockDist = eye.squaredDistanceTo(bh.getPos());
+
+              PlayerEntity best = null;
+              double bestDist = Double.MAX_VALUE;
+              for (PlayerEntity e : mc.world.getPlayers()) {
+                  if (e == p || !e.isAlive() || e.isSpectator()) continue;
+                  Box box = e.getBoundingBox().expand(e.getTargetingMargin());
+                  Optional<Vec3d> hit = box.raycast(eye, end);
+                  if (hit.isEmpty()) continue;
+                  double d = eye.squaredDistanceTo(hit.get());
+                  if (d < bestDist && d < blockDist) { bestDist = d; best = e; }
+              }
+              return best;
+          }
+
+          // FOV içindeki en yakın açıdaki oyuncu
+          PlayerEntity findTarget(MinecraftClient mc, ClientPlayerEntity p) {
+              return findTarget(mc, p, RANGE, FOV);
+          }
+
+          PlayerEntity findTarget(MinecraftClient mc, ClientPlayerEntity p, double range, float fov) {
+              PlayerEntity best = null;
+              float bestAngle = fov / 2f;   // FOV toplam açı, sapma yarısıyla kıyaslanır
+              for (PlayerEntity e : mc.world.getPlayers()) {
+                  if (e == p || !e.isAlive() || p.distanceTo(e) > range) continue;
+                  Vec3d to = e.getPos().add(0, e.getHeight() * 0.85, 0).subtract(p.getEyePos());
+                  float yaw = (float) (Math.toDegrees(Math.atan2(to.z, to.x)) - 90.0);
+                  float diff = Math.abs(MathHelper.wrapDegrees(yaw - p.getYaw()));
+                  if (diff < bestAngle) { bestAngle = diff; best = e; }
+              }
+              return best;
+          }
+
+          // =====================================================================
+          //  CLICK GUI
+          // =====================================================================
+          public static class ClickGui extends Screen {
+              static final int W = 112, HEAD = 18, ROW = 16, SLIDER = 14;
+              static final int C_HEAD = 0xE0141414, C_ROW = 0xCC1E1E1E, C_ON = 0xE0505050,
+                               C_HOVER = 0x30FFFFFF, C_ACCENT = 0xFFFFFFFF, C_TEXT = 0xFFE6E6E6, C_DIM = 0xFF9A9A9A;
+
+              static class Setting {
+                  final String name; final double min, max;
+                  final DoubleSupplier get; final DoubleConsumer set;
+                  Setting(String name, double min, double max, DoubleSupplier get, DoubleConsumer set) {
+                      this.name = name; this.min = min; this.max = max; this.get = get; this.set = set;
+                      }
+              }
+
+              static class Mod {
+                  final String name, cat;
+                  final BooleanSupplier get; final Consumer<Boolean> set;
+                  final List<Setting> settings = new ArrayList<>();
+                  boolean expanded;
+                  int key = -1;        // atanan tuş
+                  boolean down;        // önceki tick'te basılı mıydı
+                  Mod(String name, String cat, BooleanSupplier get, Consumer<Boolean> set) {
+                      this.name = name; this.cat = cat; this.get = get; this.set = set;
+                  }
+                  Mod slider(String n, double min, double max, DoubleSupplier g, DoubleConsumer s) {
+                      settings.add(new Setting(n, min, max, g, s));
+                      return this;
+                  }
+              }
+
+              static class Panel {
+                  final String cat; int x, y; boolean open = true;
+                  Panel(String cat, int x, int y) { this.cat = cat; this.x = x; this.y = y; }
+              }
+
+              record Row(Panel p, Mod m, Setting s, int x, int y, int w, int h) {
+                  boolean hit(double mx, double my) { return mx >= x && mx < x + w && my >= y && my < y + h; }
+              }
+
+              // Yeni modül eklemek için buraya satır ekle
+              static final List<Mod> MODS = new ArrayList<>();
+              static final List<Panel> PANELS = new ArrayList<>();
+
+              static {
+                  MODS.add(new Mod("Aim Assist", "Combat", () -> DeniswV2.aim, v -> DeniswV2.aim = v)
+                      .slider("Aim Range", 1, 10, () -> DeniswV2.RANGE, v -> DeniswV2.RANGE = v)
+                      .slider("FOV", 10, 360, () -> DeniswV2.FOV, v -> DeniswV2.FOV = (float) v)
+                      .slider("Smooth", 0.05, 1, () -> DeniswV2.SMOOTH, v -> DeniswV2.SMOOTH = (float) v)
+                      .slider("Speed", 1, 180, () -> DeniswV2.SPEED, v -> DeniswV2.SPEED = (float) v));
+                  MODS.add(new Mod("TriggerBot", "Combat", () -> DeniswV2.trigger, v -> DeniswV2.trigger = v)
+                      .slider("Reach", 2, 6, () -> DeniswV2.REACH, v -> DeniswV2.REACH = v)
+                      .slider("Delay", 100, 700, () -> DeniswV2.DELAY, v -> DeniswV2.DELAY = v)
+                      .slider("CPS", 1, 20, () -> DeniswV2.CPS, v -> DeniswV2.CPS = v)
+                      .slider("Charge", 0.5, 1, () -> DeniswV2.CHARGE, v -> DeniswV2.CHARGE = (float) v));
+                  MODS.add(new Mod("Bypass", "Combat", () -> DeniswV2.bypass, v -> DeniswV2.bypass = v)
+                      .slider("Jitter", 0, 1, () -> DeniswV2.JITTER, v -> DeniswV2.JITTER = v)
+                      .slider("Miss %", 0, 30, () -> DeniswV2.MISS, v -> DeniswV2.MISS = v));
+                  MODS.add(new Mod("Target ESP", "Visual", () -> DeniswV2.esp, v -> DeniswV2.esp = v)
+                      .slider("Radius", 0.3, 1.5, () -> DeniswV2.ESP_RADIUS, v -> DeniswV2.ESP_RADIUS = v)
+                      .slider("Speed", 0.5, 5, () -> DeniswV2.ESP_SPEED, v -> DeniswV2.ESP_SPEED = v));
+
+                  PANELS.add(new Panel("Combat", 20, 20));
+                  PANELS.add(new Panel("Visual", 145, 20));
+              }
+
+              Panel dragPanel; int dox, doy;
+              Row dragSlider;
+              Mod binding;   // şu an tuş atanan modül
+
+              static String keyName(int key) {
+                  String n = key >= 1000 ? "M" + (key - 1000 + 1)
+                      : InputUtil.fromKeyCode(key, 0).getLocalizedText().getString();
+                  return n.length() > 6 ? n.substring(0, 6) : n;
+              }
+
+              public ClickGui() { super(Text.literal("deniswV2")); }
+
+              @Override public boolean shouldPause() { return false; }
+
+              // Her karede panellerden satır listesi üret (çizim ve tıklama aynı listeyi kullanır)
+              List<Row> rows() {
+                  List<Row> out = new ArrayList<>();
+                  for (Panel p : PANELS) {
+                      out.add(new Row(p, null, null, p.x, p.y, W, HEAD));
+                      if (!p.open) continue;
+                      int y = p.y + HEAD;
+                      for (Mod m : MODS) {
+                          if (!m.cat.equals(p.cat)) continue;
+                          out.add(new Row(p, m, null, p.x, y, W, ROW));
+                          y += ROW;
+                          if (m.expanded) {
+                              for (Setting s : m.settings) {
+                                  out.add(new Row(p, m, s, p.x, y, W, SLIDER));
+                                  y += SLIDER;
+                              }
+                          }
+                      }
+                  }
+                  return out;
+              }
+
+              @Override
+              public void render(DrawContext ctx, int mx, int my, float delta) {
+                  ctx.fill(0, 0, width, height, 0x50000000);
+                  ctx.drawCenteredTextWithShadow(textRenderer, "DeniswClient", width / 2, 6, C_ACCENT);
+
+                  for (Row r : rows()) {
+                      boolean hover = r.hit(mx, my);
+                      if (r.m() == null) {                       // başlık
+                          ctx.fill(r.x(), r.y(), r.x() + r.w(), r.y() + r.h(), C_HEAD);
+                          String t = r.p().cat;
+                          ctx.drawTextWithShadow(textRenderer, t, r.x() + (r.w() - textRenderer.getWidth(t)) / 2,
+                              r.y() + 5, C_ACCENT);
+                      } else if (r.s() == null) {                // modül satırı
+                          boolean on = r.m().get.getAsBoolean();
+                          ctx.fill(r.x(), r.y(), r.x() + r.w(), r.y() + r.h(), on ? C_ON : C_ROW);
+                          if (on) ctx.fill(r.x(), r.y(), r.x() + 2, r.y() + r.h(), C_ACCENT);
+                          if (hover) ctx.fill(r.x(), r.y(), r.x() + r.w(), r.y() + r.h(), C_HOVER);
+                          ctx.drawTextWithShadow(textRenderer, r.m().name, r.x() + 7, r.y() + 4, on ? C_ACCENT : C_TEXT);
+                          boolean hasSet = !r.m().settings.isEmpty();
+                          if (hasSet)
+                              ctx.drawTextWithShadow(textRenderer, r.m().expanded ? "v" : ">",
+                                  r.x() + r.w() - 11, r.y() + 4, C_DIM);
+                          String bt = binding == r.m() ? "..." : (r.m().key >= 0 ? "[" + keyName(r.m().key) + "]" : null);
+                          if (bt != null)
+                              ctx.drawTextWithShadow(textRenderer, bt,
+                                  r.x() + r.w() - (hasSet ? 15 : 5) - textRenderer.getWidth(bt), r.y() + 4,
+                                  binding == r.m() ? C_ACCENT : C_DIM);
+                      } else {                                   // slider
+                          Setting s = r.s();
+                          double v = s.get.getAsDouble();
+                          double t = Math.max(0, Math.min(1, (v - s.min) / (s.max - s.min)));
+                          ctx.fill(r.x(), r.y(), r.x() + r.w(), r.y() + r.h(), C_ROW);
+                          int bx = r.x() + 4, bw = r.w() - 8, by = r.y() + r.h() - 3;
+                          ctx.fill(bx, by, bx + bw, by + 1, 0xFF3A3A3A);
+                          ctx.fill(bx, by, bx + (int) (bw * t), by + 1, C_ACCENT);
+                          ctx.drawTextWithShadow(textRenderer, s.name, r.x() + 7, r.y() + 1, C_DIM);
+                          String val = String.valueOf(Math.round(v * 100) / 100.0);
+                          ctx.drawTextWithShadow(textRenderer, val,
+                              r.x() + r.w() - 6 - textRenderer.getWidth(val), r.y() + 1, C_TEXT);
+                      }
+                  }
+                  ctx.drawCenteredTextWithShadow(textRenderer, "Orta tik / Shift+sol tik: tus ata | Sag tik: ayarlar | Backspace: tusu sil",
+                      width / 2, height - 12, C_DIM);
+              }
+
+              void applySlider(Row r, double mx) {
+                  Setting s = r.s();
+                  double t = Math.max(0, Math.min(1, (mx - r.x() - 4) / (r.w() - 8)));
+                  s.set.accept(Math.round((s.min + t * (s.max - s.min)) * 100) / 100.0);
+              }
+
+              @Override
+              public boolean mouseClicked(double mx, double my, int btn) {
+                  if (binding != null) {                         // tuş atama modu
+                      if (btn >= 2) { binding.key = 1000 + btn; DeniswV2.saveBinds(); }  // Mouse 4, 5...
+                      binding = null;                            // sol/sağ/orta tık: iptal
+                      return true;
+                  }
+                  List<Row> rows = rows();
+                  for (int i = rows.size() - 1; i >= 0; i--) {   // en üstteki panel önce
+                  Row r = rows.get(i);
+                      if (!r.hit(mx, my)) continue;
+
+                      if (r.m() == null) {                       // başlık
+                          if (btn == 0) {
+                              dragPanel = r.p(); dox = (int) mx - r.p().x; doy = (int) my - r.p().y;
+                              PANELS.remove(r.p()); PANELS.add(r.p());
+                          } else if (btn == 1) r.p().open = !r.p().open;
+                      } else if (r.s() == null) {                // modül
+                          if (btn == 2 || (btn == 0 && hasShiftDown())) binding = r.m();
+                          else if (btn == 0) r.m().set.accept(!r.m().get.getAsBoolean());
+                          else if (btn == 1 && !r.m().settings.isEmpty()) r.m().expanded = !r.m().expanded;
+                      } else if (btn == 0) {                     // slider
+                          dragSlider = r; applySlider(r, mx);
+                      }
+                      return true;
+                  }
+                  return super.mouseClicked(mx, my, btn);
+              }
+
+              @Override
+              public boolean mouseDragged(double mx, double my, int btn, double dx, double dy) {
+                  if (dragPanel != null) { dragPanel.x = (int) mx - dox; dragPanel.y = (int) my - doy; return true; }
+                  if (dragSlider != null) { applySlider(dragSlider, mx); return true; }
+                  return super.mouseDragged(mx, my, btn, dx, dy);
+              }
+
+              @Override
+              public boolean mouseReleased(double mx, double my, int btn) {
+                  dragPanel = null; dragSlider = null;
+                  return super.mouseReleased(mx, my, btn);
+              }
+
+              @Override
+              public boolean keyPressed(int key, int scan, int mods) {
+                  if (binding != null) {
+                      if (key == GLFW.GLFW_KEY_BACKSPACE || key == GLFW.GLFW_KEY_DELETE) {
+                          binding.key = -1; DeniswV2.saveBinds();            // tuşu sil
+                      } else if (key != GLFW.GLFW_KEY_ESCAPE && key != GLFW.GLFW_KEY_K) {
+                          binding.key = key; DeniswV2.saveBinds();           // ESC / K: iptal
+                      }
+                      binding = null;
+                      return true;
+                  }
+                  if (key == GLFW.GLFW_KEY_K) { close(); return true; }
+                  return super.keyPressed(key, scan, mods);
+              }
+          }
+          }
+          EOF
+      - run: gradle build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deniswv2-jar
+          path: |
+            build/libs/*.jar
+            !build/libs/*-sources.jar
