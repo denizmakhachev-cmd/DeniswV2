@@ -221,7 +221,7 @@ jobs:
               espTarget = esp ? findTarget(mc, p, Math.max(RANGE, 8.0), 360f) : null;
 
               // Aim assist: hedef burada seçilir, dönüş her render karesinde aimFrame() içinde yapılır
-              aimTarget = (aim && target != null && mc.options.attackKey.isPressed()) ? target : null;
+              aimTarget = (aim && target != null) ? target : null;
               if (bypass) {                                   // rastgelelik tick'te bir kez güncellenir (titreme yapmaz)
                   jitSmooth = 1f + (float) ((RNG.nextDouble() - 0.5) * 2 * JITTER);
                   jitSpeed  = 1f + (float) ((RNG.nextDouble() - 0.5) * 2 * JITTER);
